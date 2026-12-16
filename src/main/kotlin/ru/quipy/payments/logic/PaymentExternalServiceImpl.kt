@@ -18,6 +18,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import org.slf4j.LoggerFactory
+import ru.quipy.common.utils.LeakyBucketMeter
 import ru.quipy.common.utils.SlidingWindowRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
@@ -48,6 +49,9 @@ class PaymentExternalSystemAdapterImpl(
 ) : PaymentExternalSystemAdapter {
 
     companion object {
+        private const val ACC_12_SEND_RATE = 1_050.0
+        private const val ACC_12_SEND_BURST = 25.0
+
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
 
         val emptyBody = RequestBody.create(null, ByteArray(0))
@@ -73,6 +77,7 @@ class PaymentExternalSystemAdapterImpl(
     // отдаёт освободившееся место случайному из ждущих, и на пиках «невезучие» заказы ждали дольше дедлайна
     private val rateLimiterQueue = ReentrantLock(true)
     private val asyncRateLimiterQueue = Mutex()
+    private val asyncSendLimiter by lazy { LeakyBucketMeter(ACC_12_SEND_RATE) }
     private val asyncParallelLimiter = SuspendingSemaphore(parallelRequests)
     private val inFlight = AtomicInteger()
 
@@ -223,7 +228,10 @@ class PaymentExternalSystemAdapterImpl(
             withTimeoutOrNull(deadline - now()) {
                 asyncParallelLimiter.withPermit {
                     val (sample, pending) = asyncRateLimiterQueue.withSuspendingLock {
-                        while (!rateLimiter.tick()) delay(10)
+                        while (now() < deadline) {
+                            val waitMs = asyncSendLimiter.tryAdd(ACC_12_SEND_BURST) ?: break
+                            delay(waitMs)
+                        }
                         if (now() >= deadline) return@withTimeoutOrNull null
                         val sample = Timer.start(meterRegistry)
                         val pending = httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
@@ -289,13 +297,15 @@ class PaymentExternalSystemAdapterImpl(
     private fun completed(outcome: String) =
         meterRegistry.counter("shop.payments.completed", "account", accountName, "outcome", outcome).increment()
 
-    // Скорость, которую выдерживаем гарантированно: rateLimitPerSec вызовов за окно 1.01 с плюс до 10 мс,
-    // пока tickBlocking() заметит свободное место (проверяет раз в 10 мс). Для acc-23: 11 / 1.02 с ≈ 10.8 в секунду
-    override fun processingSpeed() =
-        minOf(
-            rateLimitPerSec * 1000.0 / (rateWindow.toMillis() + 10),
-            parallelRequests * 1000.0 / requestAverageProcessingTime.toMillis()
-        )
+    override fun processingSpeed(): Double {
+        val sendRate = if (asyncClient != null) {
+            ACC_12_SEND_RATE
+        } else {
+            // До 10 мс на проверку освободившегося места в окне.
+            rateLimitPerSec * 1000.0 / (rateWindow.toMillis() + 10)
+        }
+        return minOf(sendRate, parallelRequests * 1000.0 / requestAverageProcessingTime.toMillis())
+    }
 
     override fun averageProcessingTime(): Duration = requestAverageProcessingTime
 
