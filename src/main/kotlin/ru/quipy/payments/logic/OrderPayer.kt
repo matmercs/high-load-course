@@ -1,10 +1,14 @@
 package ru.quipy.payments.logic
 
+import io.micrometer.core.instrument.Counter
 import io.micrometer.core.instrument.MeterRegistry
+import io.micrometer.core.instrument.Tag
+import io.micrometer.core.instrument.binder.jvm.ExecutorServiceMetrics
 import jakarta.annotation.PostConstruct
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
 import ru.quipy.common.utils.CallerBlockingRejectedExecutionHandler
 import ru.quipy.common.utils.LeakyBucketMeter
@@ -12,6 +16,7 @@ import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.util.*
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -21,6 +26,7 @@ class OrderPayer {
 
     companion object {
         val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
+        private const val PAYMENT_EXECUTOR_NAME = "payment-submission-executor"
     }
 
     @Autowired
@@ -35,9 +41,16 @@ class OrderPayer {
     @Autowired
     private lateinit var paymentAccounts: List<PaymentExternalSystemAdapter>
 
+    @Value("\${payment.service-name}")
+    private lateinit var serviceName: String
+
     // Rate limiter на входе — leaky bucket (meter): каждый принятый заказ доливает 1, ведро вытекает со скоростью,
     // с которой мы гарантированно отправляем к провайдеру (для acc-23 ≈ 10.8 в секунду)
     private val bucket by lazy { LeakyBucketMeter(paymentAccounts.sumOf { it.processingSpeed() }) }
+
+    private val blockingRejectionHandler = CallerBlockingRejectedExecutionHandler()
+    private lateinit var saturatedCounter: Counter
+    private lateinit var monitoredPaymentExecutor: ExecutorService
 
     // Вызов провайдера блокирующий: 110 запросов/с * 1 с ответа = 110 потоков
     private val paymentExecutor = ThreadPoolExecutor(
@@ -46,15 +59,18 @@ class OrderPayer {
         0L,
         TimeUnit.MILLISECONDS,
         LinkedBlockingQueue(8_000),
-        NamedThreadFactory("payment-submission-executor"),
-        CallerBlockingRejectedExecutionHandler()
+        NamedThreadFactory(PAYMENT_EXECUTOR_NAME),
+        { task, executor ->
+            saturatedCounter.increment()
+            blockingRejectionHandler.rejectedExecution(task, executor)
+        }
     )
 
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
         val createdAt = System.currentTimeMillis()
         // Входящая нагрузка (Submit rate): заказ пришёл на оплату
         meterRegistry.counter("shop.payments.incoming").increment()
-        paymentExecutor.submit {
+        monitoredPaymentExecutor.submit {
             val createdEvent = paymentESService.create {
                 it.create(
                     paymentId,
@@ -73,8 +89,12 @@ class OrderPayer {
     // PostConstruct = вызови этот метод один раз, сразу после того как бин создан и в него внедрены все зависимости
     // потому что meterRegistry уже должен быть внедрен
     @PostConstruct
-    fun registerGauges() {
+    fun registerMetrics() {
         meterRegistry.gauge("shop.payments.inside", this) { it.inside() }
+        saturatedCounter = meterRegistry.counter("shop.payment.executor.saturated", "service", serviceName)
+        monitoredPaymentExecutor = ExecutorServiceMetrics.monitor(
+            meterRegistry, paymentExecutor, PAYMENT_EXECUTOR_NAME, Tag.of("service", serviceName)
+        )
     }
 
     // Внутри магазина = принятые (incoming) − завершённые (completed) в любом статусе
