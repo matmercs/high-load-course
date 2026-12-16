@@ -5,6 +5,13 @@ import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Tag
 import io.micrometer.core.instrument.binder.jvm.ExecutorServiceMetrics
 import jakarta.annotation.PostConstruct
+import jakarta.annotation.PreDestroy
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
@@ -14,7 +21,10 @@ import ru.quipy.common.utils.CallerBlockingRejectedExecutionHandler
 import ru.quipy.common.utils.LeakyBucketMeter
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
+import ru.quipy.domain.Event
 import ru.quipy.payments.api.PaymentAggregate
+import ru.quipy.payments.api.PaymentSubmittedEvent
+import java.time.Duration
 import java.util.*
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
@@ -26,6 +36,7 @@ class OrderPayer {
 
     companion object {
         val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
+        private const val PAYMENT_WORKERS = 110
         private const val PAYMENT_EXECUTOR_NAME = "payment-submission-executor"
     }
 
@@ -41,6 +52,11 @@ class OrderPayer {
     @Autowired
     private lateinit var paymentAccounts: List<PaymentExternalSystemAdapter>
 
+    @Autowired
+    private lateinit var paymentSendPacer: PaymentSendPacer
+
+    private val combineFirstSubmission by lazy { paymentAccounts.singleOrNull()?.name() == "acc-12" }
+
     @Value("\${payment.service-name}")
     private lateinit var serviceName: String
 
@@ -48,14 +64,22 @@ class OrderPayer {
     // с которой мы гарантированно отправляем к провайдеру (для acc-23 ≈ 10.8 в секунду)
     private val bucket by lazy { LeakyBucketMeter(paymentAccounts.sumOf { it.processingSpeed() }) }
 
+    // После ответа провайдера продолжаем обработку оплаты на пуле для блокирующих операций с БД.
+    private val paymentScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(PAYMENT_WORKERS))
+
+    @PreDestroy
+    fun cancelPayments() {
+        paymentScope.cancel()
+    }
+
     private val blockingRejectionHandler = CallerBlockingRejectedExecutionHandler()
     private lateinit var saturatedCounter: Counter
     private lateinit var monitoredPaymentExecutor: ExecutorService
 
     // Вызов провайдера блокирующий: 110 запросов/с * 1 с ответа = 110 потоков
     private val paymentExecutor = ThreadPoolExecutor(
-        110,
-        110,
+        PAYMENT_WORKERS,
+        PAYMENT_WORKERS,
         0L,
         TimeUnit.MILLISECONDS,
         LinkedBlockingQueue(8_000),
@@ -71,18 +95,41 @@ class OrderPayer {
         // Входящая нагрузка (Submit rate): заказ пришёл на оплату
         meterRegistry.counter("shop.payments.incoming").increment()
         monitoredPaymentExecutor.submit {
-            val createdEvent = paymentESService.create {
-                it.create(
-                    paymentId,
-                    orderId,
-                    amount
-                )
-            }
-            logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
+            val submittedTransactionId = createPayment(orderId, amount, paymentId, createdAt)
+            logger.trace("Payment $paymentId for order $orderId created.")
 
-            paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+            // Начинаем в воркере и отдаём его при первом асинхронном ожидании.
+            paymentScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline, submittedTransactionId)
+            }
         }
         return createdAt
+    }
+
+    private fun createPayment(orderId: UUID, amount: Int, paymentId: UUID, acceptedAt: Long): UUID? {
+        if (!combineFirstSubmission) {
+            paymentESService.create { it.create(paymentId, orderId, amount) }
+            return null
+        }
+
+        // Записываем первое создание и отправку вместе, до HTTP-вызова.
+        val transactionId = UUID.randomUUID()
+        val createAndSubmit: (PaymentAggregateState) -> List<Event<PaymentAggregate>> = { state ->
+            val submittedAt = now()
+            listOf(
+                state.create(paymentId, orderId, amount),
+                PaymentSubmittedEvent(
+                    paymentId = paymentId,
+                    success = true,
+                    orderId = orderId,
+                    transactionId = transactionId,
+                    startedAt = submittedAt,
+                    spentInQueueDuration = Duration.ofMillis(submittedAt - acceptedAt),
+                ),
+            )
+        }
+        paymentESService.create<Event<PaymentAggregate>>(command = createAndSubmit)
+        return transactionId
     }
 
     // Gauge: сколько заказов сейчас внутри магазина
@@ -108,6 +155,15 @@ class OrderPayer {
         val rate = paymentAccounts.sumOf { it.rateLimitPerSec() }
         // Ответ провайдера - от 0 до 2 средних (для acc-23 до 2 с)
         val worstResponse = paymentAccounts.maxOf { it.averageProcessingTime() }.multipliedBy(2)
+        if (combineFirstSubmission) {
+            val now = now()
+            val wait = paymentSendPacer.estimatedWaitMillis(paymentExecutor.queue.size + PAYMENT_WORKERS)
+            if (wait + worstResponse.toMillis() > deadline - now) {
+                meterRegistry.counter("shop.payments.rejected").increment()
+                return now + PaymentSendPacer.WINDOW_MILLIS
+            }
+            return null
+        }
         val canWaitSec = (deadline - now() - worstResponse.toMillis()) / 1000.0
         val waitMs = bucket.tryAdd(rate * maxOf(1.0, canWaitSec)) ?: return null
 
