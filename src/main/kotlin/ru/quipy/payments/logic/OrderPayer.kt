@@ -21,7 +21,10 @@ import ru.quipy.common.utils.CallerBlockingRejectedExecutionHandler
 import ru.quipy.common.utils.LeakyBucketMeter
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
+import ru.quipy.domain.Event
 import ru.quipy.payments.api.PaymentAggregate
+import ru.quipy.payments.api.PaymentSubmittedEvent
+import java.time.Duration
 import java.util.*
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
@@ -48,6 +51,8 @@ class OrderPayer {
 
     @Autowired
     private lateinit var paymentAccounts: List<PaymentExternalSystemAdapter>
+
+    private val combineFirstSubmission by lazy { paymentAccounts.singleOrNull()?.name() == "acc-12" }
 
     @Value("\${payment.service-name}")
     private lateinit var serviceName: String
@@ -87,21 +92,41 @@ class OrderPayer {
         // Входящая нагрузка (Submit rate): заказ пришёл на оплату
         meterRegistry.counter("shop.payments.incoming").increment()
         monitoredPaymentExecutor.submit {
-            val createdEvent = paymentESService.create {
-                it.create(
-                    paymentId,
-                    orderId,
-                    amount
-                )
-            }
-            logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
+            val submittedTransactionId = createPayment(orderId, amount, paymentId, createdAt)
+            logger.trace("Payment $paymentId for order $orderId created.")
 
             // Начинаем в воркере и отдаём его при первом асинхронном ожидании.
             paymentScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+                paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline, submittedTransactionId)
             }
         }
         return createdAt
+    }
+
+    private fun createPayment(orderId: UUID, amount: Int, paymentId: UUID, acceptedAt: Long): UUID? {
+        if (!combineFirstSubmission) {
+            paymentESService.create { it.create(paymentId, orderId, amount) }
+            return null
+        }
+
+        // Записываем первое создание и отправку вместе, до HTTP-вызова.
+        val transactionId = UUID.randomUUID()
+        val createAndSubmit: (PaymentAggregateState) -> List<Event<PaymentAggregate>> = { state ->
+            val submittedAt = now()
+            listOf(
+                state.create(paymentId, orderId, amount),
+                PaymentSubmittedEvent(
+                    paymentId = paymentId,
+                    success = true,
+                    orderId = orderId,
+                    transactionId = transactionId,
+                    startedAt = submittedAt,
+                    spentInQueueDuration = Duration.ofMillis(submittedAt - acceptedAt),
+                ),
+            )
+        }
+        paymentESService.create<Event<PaymentAggregate>>(command = createAndSubmit)
+        return transactionId
     }
 
     // Gauge: сколько заказов сейчас внутри магазина

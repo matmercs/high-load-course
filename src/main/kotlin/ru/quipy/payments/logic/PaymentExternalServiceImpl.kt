@@ -18,7 +18,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import org.slf4j.LoggerFactory
-import ru.quipy.common.utils.LeakyBucketMeter
 import ru.quipy.common.utils.SlidingWindowRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
@@ -29,7 +28,8 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
-import java.util.*
+import java.util.ArrayDeque
+import java.util.UUID
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -49,8 +49,8 @@ class PaymentExternalSystemAdapterImpl(
 ) : PaymentExternalSystemAdapter {
 
     companion object {
-        private const val ACC_12_STARTUP_RATE = 1_050.0
-        private const val ACC_12_STARTUP_BURST = 25.0
+        private const val ACC_12_WINDOW_MILLIS = 50L
+        private const val ACC_12_WINDOW_SIZE = 52
         private const val TIMING_SAMPLE_EVERY = 1_000
 
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
@@ -78,9 +78,7 @@ class PaymentExternalSystemAdapterImpl(
     // отдаёт освободившееся место случайному из ждущих, и на пиках «невезучие» заказы ждали дольше дедлайна
     private val rateLimiterQueue = ReentrantLock(true)
     private val asyncRateLimiterQueue = Mutex()
-    private val asyncStartupLimiter by lazy { LeakyBucketMeter(ACC_12_STARTUP_RATE) }
-    // Сглаживаем первые три секундные квоты аккаунта.
-    private var startupCallsRemaining = 3 * rateLimitPerSec
+    private val asyncSendTimes = ArrayDeque<Long>(ACC_12_WINDOW_SIZE)
     private val asyncParallelLimiter = SuspendingSemaphore(parallelRequests)
     private val inFlight = AtomicInteger()
     private val firstAttempts = AtomicInteger()
@@ -151,12 +149,18 @@ class PaymentExternalSystemAdapterImpl(
     // Повторные вызовы провайдера (вторая и третья попытки)
     private val retryCounter = meterRegistry.counter("shop.payments.retries", "account", accountName)
 
-    override suspend fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
+    override suspend fun performPaymentAsync(
+        paymentId: UUID,
+        amount: Int,
+        paymentStartedAt: Long,
+        deadline: Long,
+        submittedTransactionId: UUID?,
+    ) {
         if (asyncClient == null) logger.warn("[$accountName] Submitting payment request for payment $paymentId")
 
         // На повтор оставляем время минимум на одну попытку.
         var attempts = 1
-        var outcome = pay(paymentId, amount, paymentStartedAt, deadline)
+        var outcome = pay(paymentId, amount, paymentStartedAt, deadline, submittedTransactionId = submittedTransactionId)
         while (outcome in retriable && attempts < maxAttempts && deadline - now() >= retryBudgetMillis) {
             attempts++
             outcome = pay(paymentId, amount, paymentStartedAt, deadline, retry = true)
@@ -165,13 +169,22 @@ class PaymentExternalSystemAdapterImpl(
     }
 
     // Одна попытка оплаты: свой transactionId, свои logSubmission / logProcessing. Возвращает исход попытки
-    private suspend fun pay(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, retry: Boolean = false): String {
-        val transactionId = UUID.randomUUID()
+    private suspend fun pay(
+        paymentId: UUID,
+        amount: Int,
+        paymentStartedAt: Long,
+        deadline: Long,
+        retry: Boolean = false,
+        submittedTransactionId: UUID? = null,
+    ): String {
+        val transactionId = submittedTransactionId ?: UUID.randomUUID()
 
         // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
         // Это требуется сделать ВО ВСЕХ СЛУЧАЯХ, поскольку эта информация используется сервисом тестирования.
-        paymentESService.update(paymentId) {
-            it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
+        if (submittedTransactionId == null) {
+            paymentESService.update(paymentId) {
+                it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
+            }
         }
 
         val url = "http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount"
@@ -257,21 +270,24 @@ class PaymentExternalSystemAdapterImpl(
             withTimeoutOrNull(deadline - now()) {
                 asyncParallelLimiter.withPermit {
                     val (sample, pending) = asyncRateLimiterQueue.withSuspendingLock {
-                        if (startupCallsRemaining > 0) {
-                            while (now() < deadline) {
-                                val waitMs = asyncStartupLimiter.tryAdd(ACC_12_STARTUP_BURST) ?: break
-                                delay(waitMs)
+                        // Ограничиваем пачки на всём прогоне и ждём истечения конкретного разрешения.
+                        while (asyncSendTimes.size == ACC_12_WINDOW_SIZE && now() < deadline) {
+                            val elapsed = System.nanoTime() - asyncSendTimes.first
+                            val remaining = TimeUnit.MILLISECONDS.toNanos(ACC_12_WINDOW_MILLIS) - elapsed
+                            if (remaining <= 0) {
+                                asyncSendTimes.removeFirst()
+                                break
                             }
+                            delay((remaining - 1) / 1_000_000 + 1)
                         }
-                        while (now() < deadline && !rateLimiter.tick()) delay(10)
                         if (now() >= deadline) return@withTimeoutOrNull null
                         val sample = Timer.start(meterRegistry)
                         if (timing != null) {
                             timing.beforeSendMillis = now() - timing.acceptedAtMillis
                             timing.sentAtNanos = System.nanoTime()
                         }
+                        asyncSendTimes.addLast(System.nanoTime())
                         val pending = httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
-                        if (startupCallsRemaining > 0) startupCallsRemaining--
                         countOutgoing(retry)
                         inFlight.incrementAndGet()
                         sample to pending
@@ -335,12 +351,14 @@ class PaymentExternalSystemAdapterImpl(
     private fun completed(outcome: String) =
         meterRegistry.counter("shop.payments.completed", "account", accountName, "outcome", outcome).increment()
 
-    override fun processingSpeed() =
-        minOf(
-            // До 10 мс на проверку освободившегося места в окне.
-            rateLimitPerSec * 1000.0 / (rateWindow.toMillis() + 10),
-            parallelRequests * 1000.0 / requestAverageProcessingTime.toMillis()
-        )
+    override fun processingSpeed(): Double {
+        val sendRate = if (asyncClient != null) {
+            ACC_12_WINDOW_SIZE * 1000.0 / ACC_12_WINDOW_MILLIS
+        } else {
+            rateLimitPerSec * 1000.0 / (rateWindow.toMillis() + 10)
+        }
+        return minOf(sendRate, parallelRequests * 1000.0 / requestAverageProcessingTime.toMillis())
+    }
 
     override fun averageProcessingTime(): Duration = requestAverageProcessingTime
 
