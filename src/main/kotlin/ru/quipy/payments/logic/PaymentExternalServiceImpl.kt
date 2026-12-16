@@ -49,8 +49,9 @@ class PaymentExternalSystemAdapterImpl(
 ) : PaymentExternalSystemAdapter {
 
     companion object {
-        private const val ACC_12_SEND_RATE = 1_050.0
-        private const val ACC_12_SEND_BURST = 25.0
+        private const val ACC_12_STARTUP_RATE = 1_050.0
+        private const val ACC_12_STARTUP_BURST = 25.0
+        private const val TIMING_SAMPLE_EVERY = 1_000
 
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
 
@@ -77,9 +78,18 @@ class PaymentExternalSystemAdapterImpl(
     // отдаёт освободившееся место случайному из ждущих, и на пиках «невезучие» заказы ждали дольше дедлайна
     private val rateLimiterQueue = ReentrantLock(true)
     private val asyncRateLimiterQueue = Mutex()
-    private val asyncSendLimiter by lazy { LeakyBucketMeter(ACC_12_SEND_RATE) }
+    private val asyncStartupLimiter by lazy { LeakyBucketMeter(ACC_12_STARTUP_RATE) }
+    // Сглаживаем первые три секундные квоты аккаунта.
+    private var startupCallsRemaining = 3 * rateLimitPerSec
     private val asyncParallelLimiter = SuspendingSemaphore(parallelRequests)
     private val inFlight = AtomicInteger()
+    private val firstAttempts = AtomicInteger()
+
+    private class PaymentTiming(val acceptedAtMillis: Long) {
+        var beforeSendMillis: Long? = null
+        var sentAtNanos: Long? = null
+        var httpMillis: Long? = null
+    }
 
     init {
         if (asyncClient != null) {
@@ -166,7 +176,20 @@ class PaymentExternalSystemAdapterImpl(
 
         val url = "http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount"
         if (asyncClient != null) {
-            return payWithoutBlocking(asyncClient, url, paymentId, transactionId, deadline, retry)
+            val timing = if (!retry && firstAttempts.incrementAndGet() % TIMING_SAMPLE_EVERY == 0) {
+                PaymentTiming(paymentStartedAt)
+            } else {
+                null
+            }
+            val outcome = payWithoutBlocking(asyncClient, url, paymentId, transactionId, deadline, retry, timing)
+            if (timing != null) {
+                logger.info(
+                    "[{}] Payment timing outcome={} beforeSendMs={} httpMs={} sendToResultMs={}",
+                    accountName, outcome, timing.beforeSendMillis, timing.httpMillis,
+                    timing.sentAtNanos?.let { TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - it) },
+                )
+            }
+            return outcome
         }
 
         logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
@@ -220,7 +243,13 @@ class PaymentExternalSystemAdapterImpl(
     }
 
     private suspend fun payWithoutBlocking(
-        httpClient: HttpClient, url: String, paymentId: UUID, transactionId: UUID, deadline: Long, retry: Boolean,
+        httpClient: HttpClient,
+        url: String,
+        paymentId: UUID,
+        transactionId: UUID,
+        deadline: Long,
+        retry: Boolean,
+        timing: PaymentTiming?,
     ): String {
         val request = HttpRequest.newBuilder(URI.create(url)).POST(HttpRequest.BodyPublishers.noBody()).build()
         val response = try {
@@ -228,13 +257,21 @@ class PaymentExternalSystemAdapterImpl(
             withTimeoutOrNull(deadline - now()) {
                 asyncParallelLimiter.withPermit {
                     val (sample, pending) = asyncRateLimiterQueue.withSuspendingLock {
-                        while (now() < deadline) {
-                            val waitMs = asyncSendLimiter.tryAdd(ACC_12_SEND_BURST) ?: break
-                            delay(waitMs)
+                        if (startupCallsRemaining > 0) {
+                            while (now() < deadline) {
+                                val waitMs = asyncStartupLimiter.tryAdd(ACC_12_STARTUP_BURST) ?: break
+                                delay(waitMs)
+                            }
                         }
+                        while (now() < deadline && !rateLimiter.tick()) delay(10)
                         if (now() >= deadline) return@withTimeoutOrNull null
                         val sample = Timer.start(meterRegistry)
+                        if (timing != null) {
+                            timing.beforeSendMillis = now() - timing.acceptedAtMillis
+                            timing.sentAtNanos = System.nanoTime()
+                        }
                         val pending = httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                        if (startupCallsRemaining > 0) startupCallsRemaining--
                         countOutgoing(retry)
                         inFlight.incrementAndGet()
                         sample to pending
@@ -248,7 +285,8 @@ class PaymentExternalSystemAdapterImpl(
                         throw e
                     } finally {
                         inFlight.decrementAndGet()
-                        sample.stop(providerTimers.getValue(outcome))
+                        val httpNanos = sample.stop(providerTimers.getValue(outcome))
+                        if (timing != null) timing.httpMillis = TimeUnit.NANOSECONDS.toMillis(httpNanos)
                     }
                 }
             }
@@ -297,15 +335,12 @@ class PaymentExternalSystemAdapterImpl(
     private fun completed(outcome: String) =
         meterRegistry.counter("shop.payments.completed", "account", accountName, "outcome", outcome).increment()
 
-    override fun processingSpeed(): Double {
-        val sendRate = if (asyncClient != null) {
-            ACC_12_SEND_RATE
-        } else {
+    override fun processingSpeed() =
+        minOf(
             // До 10 мс на проверку освободившегося места в окне.
-            rateLimitPerSec * 1000.0 / (rateWindow.toMillis() + 10)
-        }
-        return minOf(sendRate, parallelRequests * 1000.0 / requestAverageProcessingTime.toMillis())
-    }
+            rateLimitPerSec * 1000.0 / (rateWindow.toMillis() + 10),
+            parallelRequests * 1000.0 / requestAverageProcessingTime.toMillis()
+        )
 
     override fun averageProcessingTime(): Duration = requestAverageProcessingTime
 
