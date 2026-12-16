@@ -5,12 +5,7 @@ import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Tag
 import io.micrometer.core.instrument.Timer
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.future.await
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore as SuspendingSemaphore
-import kotlinx.coroutines.sync.withLock as withSuspendingLock
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.EventListener
@@ -28,8 +23,8 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
-import java.util.ArrayDeque
 import java.util.UUID
+import java.util.concurrent.CancellationException
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -46,11 +41,10 @@ class PaymentExternalSystemAdapterImpl(
     private val meterRegistry: MeterRegistry,
     private val attemptTimeoutMillis: Long? = null,
     private val asyncClient: HttpClient? = null,
+    private val paymentSendPacer: PaymentSendPacer? = null,
 ) : PaymentExternalSystemAdapter {
 
     companion object {
-        private const val ACC_12_WINDOW_MILLIS = 50L
-        private const val ACC_12_WINDOW_SIZE = 52
         private const val TIMING_SAMPLE_EVERY = 1_000
 
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
@@ -77,13 +71,12 @@ class PaymentExternalSystemAdapterImpl(
     // Ждущие разрешения получают его по порядку прихода (честная блокировка). Без неё tickBlocking()
     // отдаёт освободившееся место случайному из ждущих, и на пиках «невезучие» заказы ждали дольше дедлайна
     private val rateLimiterQueue = ReentrantLock(true)
-    private val asyncRateLimiterQueue = Mutex()
-    private val asyncSendTimes = ArrayDeque<Long>(ACC_12_WINDOW_SIZE)
     private val asyncParallelLimiter = SuspendingSemaphore(parallelRequests)
     private val inFlight = AtomicInteger()
     private val firstAttempts = AtomicInteger()
 
     private class PaymentTiming(val acceptedAtMillis: Long) {
+        val prepareMillis = now() - acceptedAtMillis
         var beforeSendMillis: Long? = null
         var sentAtNanos: Long? = null
         var httpMillis: Long? = null
@@ -197,9 +190,10 @@ class PaymentExternalSystemAdapterImpl(
             val outcome = payWithoutBlocking(asyncClient, url, paymentId, transactionId, deadline, retry, timing)
             if (timing != null) {
                 logger.info(
-                    "[{}] Payment timing outcome={} beforeSendMs={} httpMs={} sendToResultMs={}",
+                    "[{}] Payment timing outcome={} beforeSendMs={} httpMs={} sendToResultMs={} prepareMs={}",
                     accountName, outcome, timing.beforeSendMillis, timing.httpMillis,
                     timing.sentAtNanos?.let { TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - it) },
+                    timing.prepareMillis,
                 )
             }
             return outcome
@@ -265,46 +259,36 @@ class PaymentExternalSystemAdapterImpl(
         timing: PaymentTiming?,
     ): String {
         val request = HttpRequest.newBuilder(URI.create(url)).POST(HttpRequest.BodyPublishers.noBody()).build()
+        val attemptBudget = if (retry) retryBudgetMillis else requestAverageProcessingTime.toMillis()
+        lateinit var sample: Timer.Sample
         val response = try {
             // Дедлайн включает ожидание лимитеров и чтение всего ответа.
             withTimeoutOrNull(deadline - now()) {
-                asyncParallelLimiter.withPermit {
-                    val (sample, pending) = asyncRateLimiterQueue.withSuspendingLock {
-                        // Ограничиваем пачки на всём прогоне и ждём истечения конкретного разрешения.
-                        while (asyncSendTimes.size == ACC_12_WINDOW_SIZE && now() < deadline) {
-                            val elapsed = System.nanoTime() - asyncSendTimes.first
-                            val remaining = TimeUnit.MILLISECONDS.toNanos(ACC_12_WINDOW_MILLIS) - elapsed
-                            if (remaining <= 0) {
-                                asyncSendTimes.removeFirst()
-                                break
-                            }
-                            delay((remaining - 1) / 1_000_000 + 1)
-                        }
-                        if (now() >= deadline) return@withTimeoutOrNull null
-                        val sample = Timer.start(meterRegistry)
+                requireNotNull(paymentSendPacer).send(
+                    latestStartAt = deadline - attemptBudget,
+                    parallelLimiter = asyncParallelLimiter,
+                    start = {
+                        sample = Timer.start(meterRegistry)
                         if (timing != null) {
                             timing.beforeSendMillis = now() - timing.acceptedAtMillis
                             timing.sentAtNanos = System.nanoTime()
                         }
-                        asyncSendTimes.addLast(System.nanoTime())
                         val pending = httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
                         countOutgoing(retry)
                         inFlight.incrementAndGet()
-                        sample to pending
-                    }
-
-                    var outcome = "timeout"
-                    try {
-                        pending.await().also { outcome = "response" }
-                    } catch (e: IOException) {
-                        outcome = "io_error"
-                        throw e
-                    } finally {
+                        pending
+                    },
+                    onComplete = { error ->
+                        val outcome = when (error) {
+                            null -> "response"
+                            is CancellationException -> "timeout"
+                            else -> "io_error"
+                        }
                         inFlight.decrementAndGet()
                         val httpNanos = sample.stop(providerTimers.getValue(outcome))
                         if (timing != null) timing.httpMillis = TimeUnit.NANOSECONDS.toMillis(httpNanos)
-                    }
-                }
+                    },
+                )
             }
         } catch (e: IOException) {
             paymentESService.update(paymentId) {
@@ -353,7 +337,7 @@ class PaymentExternalSystemAdapterImpl(
 
     override fun processingSpeed(): Double {
         val sendRate = if (asyncClient != null) {
-            ACC_12_WINDOW_SIZE * 1000.0 / ACC_12_WINDOW_MILLIS
+            PaymentSendPacer.ratePerSecond
         } else {
             rateLimitPerSec * 1000.0 / (rateWindow.toMillis() + 10)
         }

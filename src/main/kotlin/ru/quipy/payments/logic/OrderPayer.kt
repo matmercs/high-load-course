@@ -52,6 +52,9 @@ class OrderPayer {
     @Autowired
     private lateinit var paymentAccounts: List<PaymentExternalSystemAdapter>
 
+    @Autowired
+    private lateinit var paymentSendPacer: PaymentSendPacer
+
     private val combineFirstSubmission by lazy { paymentAccounts.singleOrNull()?.name() == "acc-12" }
 
     @Value("\${payment.service-name}")
@@ -152,6 +155,15 @@ class OrderPayer {
         val rate = paymentAccounts.sumOf { it.rateLimitPerSec() }
         // Ответ провайдера - от 0 до 2 средних (для acc-23 до 2 с)
         val worstResponse = paymentAccounts.maxOf { it.averageProcessingTime() }.multipliedBy(2)
+        if (combineFirstSubmission) {
+            val now = now()
+            val wait = paymentSendPacer.estimatedWaitMillis(paymentExecutor.queue.size + PAYMENT_WORKERS)
+            if (wait + worstResponse.toMillis() > deadline - now) {
+                meterRegistry.counter("shop.payments.rejected").increment()
+                return now + PaymentSendPacer.WINDOW_MILLIS
+            }
+            return null
+        }
         val canWaitSec = (deadline - now() - worstResponse.toMillis()) / 1000.0
         val waitMs = bucket.tryAdd(rate * maxOf(1.0, canWaitSec)) ?: return null
 
