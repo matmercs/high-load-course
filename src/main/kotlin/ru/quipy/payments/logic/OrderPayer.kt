@@ -5,6 +5,13 @@ import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Tag
 import io.micrometer.core.instrument.binder.jvm.ExecutorServiceMetrics
 import jakarta.annotation.PostConstruct
+import jakarta.annotation.PreDestroy
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
@@ -26,6 +33,7 @@ class OrderPayer {
 
     companion object {
         val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
+        private const val PAYMENT_WORKERS = 110
         private const val PAYMENT_EXECUTOR_NAME = "payment-submission-executor"
     }
 
@@ -48,14 +56,22 @@ class OrderPayer {
     // с которой мы гарантированно отправляем к провайдеру (для acc-23 ≈ 10.8 в секунду)
     private val bucket by lazy { LeakyBucketMeter(paymentAccounts.sumOf { it.processingSpeed() }) }
 
+    // После ответа провайдера продолжаем обработку оплаты на пуле для блокирующих операций с БД.
+    private val paymentScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(PAYMENT_WORKERS))
+
+    @PreDestroy
+    fun cancelPayments() {
+        paymentScope.cancel()
+    }
+
     private val blockingRejectionHandler = CallerBlockingRejectedExecutionHandler()
     private lateinit var saturatedCounter: Counter
     private lateinit var monitoredPaymentExecutor: ExecutorService
 
     // Вызов провайдера блокирующий: 110 запросов/с * 1 с ответа = 110 потоков
     private val paymentExecutor = ThreadPoolExecutor(
-        110,
-        110,
+        PAYMENT_WORKERS,
+        PAYMENT_WORKERS,
         0L,
         TimeUnit.MILLISECONDS,
         LinkedBlockingQueue(8_000),
@@ -80,7 +96,10 @@ class OrderPayer {
             }
             logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
 
-            paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+            // Начинаем в воркере и отдаём его при первом асинхронном ожидании.
+            paymentScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+            }
         }
         return createdAt
     }

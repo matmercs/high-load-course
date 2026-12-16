@@ -63,6 +63,7 @@ class PaymentAccountsConfig {
                     paymentProviderHostPort,
                     token,
                     meterRegistry,
+                    asyncClient = javaClient.takeIf { account.accountName == "acc-12" },
                     attemptTimeoutMillis = acc7AttemptTimeoutMillis.takeIf { it > 0 && account.accountName == "acc-7" },
                 )
             }
